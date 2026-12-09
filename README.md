@@ -36,6 +36,7 @@ Progress never leaves this machine.
 
 <br />
 
+[**Download**](#download-and-install) ·
 [Quick start](#quick-start) ·
 [What it is](#what-it-is) ·
 [Curriculum](#curriculum) ·
@@ -45,6 +46,45 @@ Progress never leaves this machine.
 [Build](#package-a-desktop-build)
 
 </div>
+
+---
+
+## Download and install
+
+**You do not need a terminal, Node or any developer tools.** Download one file, double-click it, then open ElectroTech Terminal from your Start menu or desktop like any other app.
+
+**[⬇ Go to the latest download page](https://github.com/L-S-CAPITAL/cert-2/releases/latest)**, scroll to **Assets**, and pick the file for your computer:
+
+| Your computer | Download this file | Then |
+|---|---|---|
+| **Windows 10 / 11** | `ElectroTech-Terminal-Setup-….exe` | Double-click it. It installs in a few seconds (no administrator password needed), adds **ElectroTech Terminal** to your Start menu and puts a shortcut on your desktop, then opens the app. |
+| **Mac with Apple silicon** (M1, M2, M3, M4) | `ElectroTech-Terminal-…-mac-arm64.dmg` | Double-click it, then drag **ElectroTech Terminal** onto the **Applications** folder. Open it from Applications or Launchpad. |
+| **Mac with an Intel chip** | `ElectroTech-Terminal-…-mac-x64.dmg` | Same as above. Not sure which Mac you have? Apple menu > **About This Mac**: the **Chip** line says "Apple M…" (use arm64) or "Intel" (use x64). |
+| **Linux** | `ElectroTech-Terminal-…-linux-x86_64.AppImage` | Right-click the file > **Properties** > **Permissions** > tick **Allow executing file as a program**, then double-click it. (On some newer Ubuntu versions an AppImage needs the `libfuse2` package first.) |
+
+Ignore the other files in the list (`SHA256SUMS.txt` is only for checking a download wasn't corrupted).
+
+Your study progress stays on your computer. Uninstalling the app does not delete it, and updating is just installing the newer file over the old one.
+
+### "Windows protected your PC" (Windows SmartScreen)
+
+The first time you run the installer, Windows may show a blue box titled **Windows protected your PC**. That is normal for an app that has no paid code-signing certificate; it does not mean the file is infected. To continue:
+
+1. Click **More info** (the small text link in the box).
+2. Click **Run anyway**.
+
+You only need to do this once per downloaded installer.
+
+### "Cannot be opened because the developer cannot be verified" (macOS)
+
+The app is not signed with an Apple developer certificate, so macOS asks you to confirm it the first time:
+
+- **macOS 14 Sonoma and earlier:** in **Applications**, hold **Control** and click (or right-click) **ElectroTech Terminal**, choose **Open**, then click **Open** again.
+- **macOS 15 Sequoia and later:** double-click the app once and close the warning. Then open **System Settings > Privacy & Security**, scroll down to the message about *ElectroTech Terminal*, click **Open Anyway**, and enter your password.
+
+After that it opens normally every time.
+
+Running from source instead? See [Quick start](#quick-start).
 
 ---
 
@@ -276,8 +316,10 @@ npm run dev:renderer
 ```bash
 npm run build:renderer   # typecheck + Vite with relative asset paths
 npm run pack             # unpacked directory in release/
-npm run dist             # installers
+npm run dist             # installers for the OS you are on, in release/
 ```
+
+Releases for other people are built by GitHub Actions, not on your own machine; see [Making a release](#making-a-release-maintainers).
 
 The packaged app loads `dist/index.html` with `loadFile`. Production CSP is a `<meta http-equiv="Content-Security-Policy">` tag that Vite injects into `dist/index.html` at build time (header CSP does not reach `file://` pages): `default-src 'self'`, `script-src 'self'` and `style-src 'self'` with no inline code or eval, no remote connect, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`. `afterPack` runs `scripts/afterPack.js` (Electron fuses: RunAsNode, NODE_OPTIONS and inspect flags off; cookie encryption and OnlyLoadAppFromAsar on; **ASAR integrity validation on for Windows and macOS only**, where Electron supports it and electron-builder embeds the header hash; Linux has no ASAR integrity support; GrantFileProtocolExtraPrivileges stays on because the app loads from `file://`). Output directory: **`release/`**.
 
@@ -507,6 +549,22 @@ Coverage is unit-level and biased toward the parts that must not silently corrup
 
 Add a test next to the file you change. Prefer Vitest + jsdom; do not stand up Electron for data tests.
 
+### Making a release (maintainers)
+
+`.github/workflows/release.yml` builds the installers people download and attaches them to a GitHub Release. Nothing needs to be installed locally.
+
+1. Set `"version"` in `package.json` (for example `1.0.1`), commit and merge it to `main`.
+2. Create and push a tag that matches it: `git tag v1.0.1 && git push origin v1.0.1` (or draft a new release in the GitHub web page and choose "Create new tag").
+3. The **Release** workflow runs: type-check, tests, build, then one installer per OS (Windows `.exe` setup, macOS `.dmg` for Apple silicon and Intel, Linux `.AppImage`). Each installer is installed or opened and launched once as a smoke test (the Windows one is silently installed, its Start menu and desktop shortcuts are checked, the app is started and then uninstalled). Only if all of that passes does it publish the release, with a `SHA256SUMS.txt`. The build fails early if the tag does not match `package.json`.
+4. The link in the [Download](#download-and-install) section, `https://github.com/L-S-CAPITAL/cert-2/releases/latest`, now serves the new files.
+
+Other ways to run it:
+
+- A tag with a suffix such as `v1.0.1-test.1` is a rehearsal: it does everything above but creates a **draft pre-release** that only maintainers can see (delete the release and the tag afterwards).
+- **Actions > Release > Run workflow** and pull requests that touch the packaging files build and smoke-test the installers and keep them as workflow artifacts for 14 days. They never create a release.
+
+The installers are unsigned (no code-signing certificate), which is why the Download section explains the SmartScreen and macOS warnings. The `electron-winstaller` "install-scripts / allowScripts" warning that npm 11 prints during `npm install` belongs to the Squirrel.Windows target, which this project does not use (it builds NSIS), so there is nothing to approve.
+
 ### Continuous integration
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and on pushes to `main`:
@@ -516,7 +574,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and on pu
 | `check` | Ubuntu, Node 22 | `npm ci`, `tsc --noEmit`, `vitest run`, `vite build`, and `scripts/check-csp.mjs`, which checks that `dist/index.html` carries the production CSP `<meta>` tag with the expected directives |
 | `package` | Ubuntu, Windows, macOS | Runs only after `check` passes. Builds with `electron-builder --dir` (unpacked, unsigned, never published), prints the applied Electron fuses, and uploads the unpacked app as a `.tar.gz` artifact kept for 7 days |
 
-Icons come from the committed `build/` files (see [App icon](#app-icon)), so no job creates a placeholder icon any more. Newer runs for the same branch cancel older ones. Dependabot (`.github/dependabot.yml`) opens weekly update PRs for npm and GitHub Actions, grouping minor and patch bumps into one PR each.
+The separate **Release** workflow (`release.yml`) only builds real installers; see [Making a release](#making-a-release-maintainers). Icons come from the committed `build/` files (see [App icon](#app-icon)), so no job creates a placeholder icon any more. Newer runs for the same branch cancel older ones. Dependabot (`.github/dependabot.yml`) opens weekly update PRs for npm and GitHub Actions, grouping minor and patch bumps into one PR each.
 
 ---
 
