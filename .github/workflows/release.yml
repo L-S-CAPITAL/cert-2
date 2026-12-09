@@ -1,0 +1,312 @@
+name: Release
+
+# Builds the installers people download:
+#   Windows  ElectroTech-Terminal-Setup-<version>.exe       (one-click, per-user, no admin)
+#   macOS    ElectroTech-Terminal-<version>-mac-arm64.dmg   (Apple silicon)
+#            ElectroTech-Terminal-<version>-mac-x64.dmg     (Intel)
+#   Linux    ElectroTech-Terminal-<version>-linux-x86_64.AppImage
+#
+# How it is used:
+#   * Push a tag like v1.0.0 (it must match "version" in package.json):
+#     builds all three, smoke-tests each installer, then publishes a GitHub
+#     Release with the files plus SHA256SUMS.txt. The release is what
+#     https://github.com/L-S-CAPITAL/cert-2/releases/latest points at.
+#   * A tag with a suffix, e.g. v1.0.0-test.1, is a rehearsal: the same
+#     steps run, but the release is created as a DRAFT pre-release that only
+#     maintainers can see (delete it and the tag afterwards).
+#   * "Run workflow" (workflow_dispatch) and pull requests that touch the
+#     packaging files build and smoke-test everything and keep the installers
+#     as workflow artifacts for 14 days. They never create a release.
+#
+# Unsigned: there are no code-signing certificates, so Windows SmartScreen
+# and macOS Gatekeeper warn on first launch (see the README Download section).
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'build/**'
+      - 'icon.png'
+      - 'scripts/afterPack.js'
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never cancel a tag build half way through publishing.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+# Read-only by default; only the final "release" job can write.
+permissions:
+  contents: read
+
+env:
+  # Matches package.json "engines": { "node": ">=22.12.0" }.
+  NODE_VERSION: 22.x
+  # Unsigned builds: never go looking for signing certificates.
+  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          tag="${GITHUB_REF_NAME}"
+          if [ "$tag" != "v${version}" ] && [[ "$tag" != "v${version}-"* ]]; then
+            echo "::error::Tag ${tag} does not match package.json version ${version}. Bump \"version\" in package.json first (or use a tag like v${version})."
+            exit 1
+          fi
+          echo "Releasing ${tag} (package.json version ${version})"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Unit tests
+        run: npx vitest run
+
+      - name: Build renderer
+        run: npx vite build
+
+      - name: Verify production CSP meta tag
+        run: node scripts/check-csp.mjs dist/index.html
+
+  installers:
+    name: installer (${{ matrix.label }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows
+            builder_args: --win nsis
+            files: release/ElectroTech-Terminal-Setup-*.exe
+          - os: macos-latest
+            label: macOS
+            builder_args: --mac dmg --x64 --arm64
+            files: release/ElectroTech-Terminal-*.dmg
+          - os: ubuntu-latest
+            label: Linux
+            builder_args: --linux AppImage
+            files: release/ElectroTech-Terminal-*.AppImage
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # electron-builder's Windows NSIS target needs nothing extra.
+      # (electron-winstaller, which npm 11+ warns about under "install-scripts
+      # not yet covered by allowScripts", is only used by the Squirrel.Windows
+      # target. We build NSIS, so that script never runs and the warning is
+      # harmless; there is nothing to approve.)
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build renderer
+        run: npx vite build
+
+      # --publish never: nothing is uploaded from here. The installer files
+      # are handed to the "release" job as workflow artifacts.
+      - name: Build installer
+        run: npx electron-builder ${{ matrix.builder_args }} --publish never
+
+      - name: List installers
+        run: ls -lh ${{ matrix.files }}
+
+      # ---------------------------------------------------------------
+      # Smoke tests: install the real installer the way a user would and
+      # make sure the app starts and stays running for a few seconds.
+      # ---------------------------------------------------------------
+      - name: Smoke test the Windows installer (silent install, shortcuts, launch, uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem release/ElectroTech-Terminal-Setup-*.exe | Select-Object -First 1
+          Write-Host "Installer: $($setup.Name) ($([math]::Round($setup.Length/1MB,1)) MB)"
+
+          # /S = silent. One-click installers install per user, no admin prompt.
+          Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait
+
+          $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+          $exe = Get-ChildItem $programs -Recurse -Filter 'ElectroTech Terminal.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw "Installed app not found under $programs" }
+          Write-Host "Installed to: $($exe.DirectoryName)"
+
+          $desktop = Join-Path $env:USERPROFILE 'Desktop\ElectroTech Terminal.lnk'
+          $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\ElectroTech Terminal.lnk'
+          foreach ($shortcut in @($desktop, $startMenu)) {
+            if (-not (Test-Path $shortcut)) { throw "Missing shortcut: $shortcut" }
+            $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+            Write-Host "Shortcut OK: $shortcut -> $target"
+            if ($target -ne $exe.FullName) { throw "Shortcut points at $target, expected $($exe.FullName)" }
+          }
+
+          # Launch it and make sure it is still running after 10 seconds.
+          $proc = Start-Process -FilePath $exe.FullName -PassThru
+          Start-Sleep -Seconds 10
+          $running = Get-Process -Name 'ElectroTech Terminal' -ErrorAction SilentlyContinue
+          if (-not $running) { throw 'The app exited within 10 seconds of launching' }
+          Write-Host "App is running ($($running.Count) processes)"
+          $running | Stop-Process -Force
+          Start-Sleep -Seconds 2
+
+          # Uninstall (the uninstaller hands off to a temp copy, so poll).
+          $uninstaller = Join-Path $exe.DirectoryName 'Uninstall ElectroTech Terminal.exe'
+          if (-not (Test-Path $uninstaller)) { throw "Uninstaller not found: $uninstaller" }
+          Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait
+          $gone = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            if (-not (Test-Path $exe.FullName)) { $gone = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if ($gone) { Write-Host 'Uninstalled cleanly' } else { Write-Warning 'Uninstall did not finish within 30 s' }
+
+      - name: Smoke test the macOS disk images (open, check the app, launch the one for this Mac)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          host_arch="$(uname -m)"   # arm64 on Apple silicon runners
+          for dmg in release/ElectroTech-Terminal-*.dmg; do
+            echo "=== $dmg"
+            mnt="$(mktemp -d)"
+            hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt" >/dev/null
+            app="$mnt/ElectroTech Terminal.app"
+            test -d "$app"
+            test -L "$mnt/Applications"   # the "drag to Applications" shortcut
+            bin="$app/Contents/MacOS/ElectroTech Terminal"
+            echo "Architectures: $(lipo -archs "$bin")"
+            case "$dmg" in
+              *-mac-arm64.dmg) want=arm64 ;;
+              *-mac-x64.dmg)   want=x86_64 ;;
+            esac
+            lipo -archs "$bin" | grep -qw "$want"
+            if [ "$want" = "$host_arch" ] || { [ "$want" = x86_64 ] && [ "$host_arch" = x86_64 ]; }; then
+              copy="$(mktemp -d)/ElectroTech Terminal.app"
+              ditto "$app" "$copy"
+              "$copy/Contents/MacOS/ElectroTech Terminal" >/tmp/app.log 2>&1 &
+              pid=$!
+              sleep 10
+              if kill -0 "$pid" 2>/dev/null; then echo "App is running"; kill "$pid"; else echo "::error::The app exited within 10 seconds"; cat /tmp/app.log; exit 1; fi
+            fi
+            hdiutil detach "$mnt" >/dev/null
+          done
+
+      - name: Smoke test the Linux AppImage (launch under a virtual display)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          image="$(ls release/ElectroTech-Terminal-*.AppImage | head -n1)"
+          chmod +x "$image"
+          # The runner has no FUSE, so ask the AppImage to unpack itself; the
+          # CI sandbox also lacks the setuid helper, hence --no-sandbox here.
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          xvfb-run -a bash -c "\"$image\" --no-sandbox >/tmp/app.log 2>&1 & pid=\$!; sleep 12; if kill -0 \$pid 2>/dev/null; then echo 'App is running'; kill \$pid; else echo '::error::The app exited within 12 seconds'; cat /tmp/app.log; exit 1; fi"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer-${{ matrix.label }}
+          path: ${{ matrix.files }}
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    # Only for pushed version tags. Branch runs, pull requests and manual
+    # runs stop after the installers job and just keep the artifacts.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: installers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Checksums
+        working-directory: dist-release
+        run: |
+          sha256sum -- * | tee SHA256SUMS.txt
+          ls -lh
+
+      - name: Write release notes
+        run: |
+          cat > notes.md <<'NOTES'
+          ## How to install (no terminal needed)
+
+          Pick the file for your computer in **Assets** below, download it and double-click it.
+
+          | Your computer | Download this file |
+          |---|---|
+          | **Windows 10 / 11** | `ElectroTech-Terminal-Setup-….exe`: installs in a few seconds and adds a Start menu entry and a desktop shortcut |
+          | **Mac with Apple silicon** (M1, M2, M3, M4) | `ElectroTech-Terminal-…-mac-arm64.dmg`: open it and drag the app onto Applications |
+          | **Mac with an Intel chip** | `ElectroTech-Terminal-…-mac-x64.dmg` |
+          | **Linux** | `ElectroTech-Terminal-…-linux-x86_64.AppImage`: make it executable, then double-click |
+
+          Not sure which Mac you have? Apple menu > About This Mac: the line "Chip" says Apple M-something (arm64) or Intel (x64).
+
+          These installers are **not code-signed**, so Windows and macOS show a one-time warning. It is expected. See the
+          [Download section of the README](https://github.com/L-S-CAPITAL/cert-2#download-and-install) for the exact clicks.
+
+          `SHA256SUMS.txt` lets you check a download was not corrupted.
+
+          ---
+          NOTES
+
+      - name: Create (or update) the release
+        run: |
+          set -euo pipefail
+          flags=()
+          # A tag with a suffix (v1.0.0-test.1) is a rehearsal: keep it a
+          # draft pre-release so it is not public and not "latest".
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease --draft); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists; replacing its files"
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* \
+              --verify-tag \
+              --title "ElectroTech Terminal ${TAG#v}" \
+              --notes-file notes.md \
+              --generate-notes \
+              "${flags[@]}"
+          fi
+          gh release view "$TAG" --json url,isDraft,isPrerelease -q '"\(.url) draft=\(.isDraft) prerelease=\(.isPrerelease)"'
