@@ -34,6 +34,7 @@ const required = {
   'script-src': ["'self'"],
   'object-src': ["'none'"],
   'base-uri': ["'none'"],
+  'connect-src': ["'self'"],
 };
 for (const [name, values] of Object.entries(required)) {
   const actual = directives.get(name) ?? [];
@@ -41,9 +42,24 @@ for (const [name, values] of Object.entries(required)) {
     if (!actual.includes(value)) fail(`CSP ${name} must include ${value} (got: ${actual.join(' ') || 'nothing'})`);
   }
 }
+
 const scriptSrc = directives.get('script-src') ?? [];
 for (const unsafe of ["'unsafe-inline'", "'unsafe-eval'"]) {
   if (scriptSrc.includes(unsafe)) fail(`CSP script-src must not include ${unsafe}`);
+}
+
+const allowedConnect = new Set([
+  "'self'",
+  'https://identitytoolkit.googleapis.com',
+  'https://securetoken.googleapis.com',
+  'https://firestore.googleapis.com',
+  'wss://firestore.googleapis.com',
+]);
+const connectSrc = directives.get('connect-src') ?? [];
+for (const entry of connectSrc) {
+  if (!allowedConnect.has(entry)) {
+    fail(`CSP connect-src contains unexpected origin: ${entry}`);
+  }
 }
 
 console.log(`CSP OK: ${policy}`);

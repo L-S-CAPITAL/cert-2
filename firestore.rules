@@ -1,0 +1,36 @@
+rules_version = '2';
+
+// Owner-only access for ElectroTech Terminal user profiles and study progress.
+// Every other collection and document is denied by default.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+
+      allow create, update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'version',
+          'email',
+          'displayName',
+          'updatedAt',
+          'progress',
+          'settings'
+        ])
+        && request.resource.data.version is int
+        && request.resource.data.email is string
+        && request.resource.data.email.size() <= 320
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 100
+        && request.resource.data.updatedAt is number
+        && request.resource.data.progress is map
+        && request.resource.data.settings is map;
+
+      allow delete: if request.auth != null && request.auth.uid == uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

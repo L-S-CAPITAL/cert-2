@@ -6,3 +6,6 @@ release/
 .vite/
 coverage/
 ci-artifacts/
+.env
+.env.local
+.firebase/

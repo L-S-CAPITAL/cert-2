@@ -347,7 +347,27 @@ App identity from `package.json`:
 
 ## Privacy & progress
 
-There is **no account, no backend, and no telemetry**.
+ElectroTech Terminal works **fully offline** by default, or with an **optional free online account** (Firebase) to sync your progress across devices. There are no ads and no third-party analytics or telemetry.
+
+### Online accounts & privacy
+
+- **What is stored in the cloud:** only your email address, display name, study progress (completed topics, session logs, total study time, quiz attempts) and display settings (theme and timer layout), saved in Firestore under `users/{uid}`.
+- **Offline-first sync:** progress is always saved locally first. On sign-in, local progress is merged into your cloud profile (completed topics take the union, sessions and quiz attempts deduplicate by id, settings use the latest timestamp) so nothing is lost.
+- **How to delete your account:** open your name in the top-right header → **Delete my account**, type `DELETE`, and confirm. This permanently deletes your Firestore document (`users/{uid}`) and your Firebase Auth account.
+- **Continuing offline:** click **Continue offline** on the first-launch screen to use the app with local storage only.
+
+### Firebase setup (maintainers)
+
+Online accounts use Firebase Authentication (Email/Password only, no OAuth popups) and Cloud Firestore on the **free Spark plan** (never enable billing).
+
+1. Create a Firebase project on the Spark plan (e.g. `electrotech-terminal`) in the [Firebase Console](https://console.firebase.google.com/).
+2. Register a **Web app** and copy its public `firebaseConfig` values into `.env.local` (see `.env.example`) or into `DEFAULT_FIREBASE_CONFIG` in `src/firebase/config.ts` (Firebase web config is public by design; never commit service-account keys).
+3. In **Authentication → Sign-in method**, enable **Email/Password**.
+4. In **Firestore Database**, create a database in production mode.
+5. Deploy the owner-only security rules included in this repo (`firestore.rules`):
+   ```bash
+   npx -y firebase-tools@latest deploy --only firestore:rules --project <your-project-id>
+   ```
 
 | Fact | Detail |
 |---|---|
@@ -490,7 +510,7 @@ Tests live beside the modules they cover: `*.test.ts` under `src/data/` and `src
 | Node in renderer | off |
 | Sandbox | on |
 | Preload surface | `platform`, `versions` only |
-| CSP (prod) | `<meta>` tag in `dist/index.html`: `default-src 'self'`; no inline script/style; no remote connect; no object |
+| CSP (prod) | `<meta>` tag in `dist/index.html`: `default-src 'self'`; no inline script/style; `connect-src` limited to `'self'` plus Firebase Auth & Firestore endpoints; no object |
 | New windows | denied |
 | Off-tree navigation / redirects | prevented |
 | Browser permissions | all denied |

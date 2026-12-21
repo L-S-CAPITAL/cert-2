@@ -7,6 +7,7 @@ import {
   loadPersisted,
   savePersisted,
   toPersisted,
+  PersistedProgress,
   sanitizePersistedState,
 } from './persist';
 
@@ -227,6 +228,19 @@ export function createProgressStore(storage: Storage) {
       } catch {
         return false;
       }
+    },
+
+    /**
+     * Apply merged progress from cloud sync without disturbing an active study timer.
+     */
+    replaceFromSync(persisted: PersistedProgress): void {
+      const clean = sanitizePersistedState(persisted);
+      commit({
+        ...clean,
+        startTime: state.startTime,
+        activeUnitId: state.activeUnitId,
+        activeTopicId: state.activeTopicId,
+      });
     },
 
     reset(): void {

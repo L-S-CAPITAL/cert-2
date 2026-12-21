@@ -1,5 +1,7 @@
 import React from 'react';
 import type { Theme } from '../stores/settings';
+import type { AccountUser } from '../stores/accountBackend';
+import type { SyncStatus } from './AccountModal';
 import BrandMark from './BrandMark';
 
 /**
@@ -11,11 +13,19 @@ export const APP_HEADING = 'Certificate II in Electrotechnology Prep Terminal fo
 interface TerminalHeaderProps {
   theme?: Theme;
   onToggleTheme?: () => void;
+  accountUser?: AccountUser | null;
+  syncStatus?: SyncStatus;
+  onOpenAccount?: () => void;
+  onOpenSignIn?: () => void;
 }
 
 const TerminalHeader: React.FC<TerminalHeaderProps> = ({
   theme = 'dark',
   onToggleTheme,
+  accountUser = null,
+  syncStatus = 'idle',
+  onOpenAccount,
+  onOpenSignIn,
 }) => {
   // The live clock lives in the StatusBar; the header only shows the date,
   // so a once-a-minute refresh is enough to roll over at midnight.
@@ -34,6 +44,9 @@ const TerminalHeader: React.FC<TerminalHeaderProps> = ({
   });
 
   const electronVersion = window.electrotech?.versions.electron;
+  const accountLabel = accountUser
+    ? accountUser.displayName || accountUser.email
+    : 'Sign in';
 
   return (
     <header className="terminal-header">
@@ -45,6 +58,30 @@ const TerminalHeader: React.FC<TerminalHeaderProps> = ({
         <BrandMark className="brand-mark-end" />
       </h1>
       <div className="terminal-controls">
+        {accountUser && onOpenAccount && (
+          <button
+            type="button"
+            className="terminal-btn account-header-btn"
+            onClick={onOpenAccount}
+            title={`Account: ${accountUser.email} (${syncStatus})`}
+          >
+            <span
+              className={`account-sync-dot ${syncStatus}`}
+              aria-hidden="true"
+            />
+            <span className="account-header-label">{accountLabel}</span>
+          </button>
+        )}
+        {!accountUser && onOpenSignIn && (
+          <button
+            type="button"
+            className="terminal-btn account-header-btn"
+            onClick={onOpenSignIn}
+            title="Sign in or create an account to sync progress"
+          >
+            <span className="account-header-label">Sign in</span>
+          </button>
+        )}
         {onToggleTheme && (
           <button
             type="button"
