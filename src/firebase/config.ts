@@ -19,12 +19,12 @@ export interface FirebaseWebConfig {
  * NEVER place service-account keys or admin credentials in this file.
  */
 export const DEFAULT_FIREBASE_CONFIG: FirebaseWebConfig = {
-  apiKey: '',
-  authDomain: '',
-  projectId: '',
-  storageBucket: '',
-  messagingSenderId: '',
-  appId: '',
+  apiKey: 'AIzaSyCjIPgZaRYn_fZnAiG0-ZNaiHpQ1vaq8Bg',
+  authDomain: 'electrotech-terminal.firebaseapp.com',
+  projectId: 'electrotech-terminal',
+  storageBucket: 'electrotech-terminal.firebasestorage.app',
+  messagingSenderId: '218790320736',
+  appId: '1:218790320736:web:60d6a2c45044bb1a6a8105',
 };
 
 function readEnv(key: keyof ImportMetaEnv): string {
