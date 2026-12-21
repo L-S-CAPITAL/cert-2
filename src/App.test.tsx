@@ -1,11 +1,14 @@
 import React from 'react';
 import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { SHORTCUT_BLOCK_ATTR } from './shortcuts';
 import { progressStore } from './stores/progress';
 import { ALL_UNITS } from './data/course';
+import { ACCOUNT_MODE_KEY } from './stores/authValidation';
+import type { AccountBackend } from './stores/accountBackend';
+import { emptyPersisted } from './stores/persist';
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -26,6 +29,7 @@ const selectedTab = () =>
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
+  localStorage.setItem(ACCOUNT_MODE_KEY, 'offline');
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -338,5 +342,81 @@ describe('No provider affiliation in the UI', () => {
     expect(selectedTab()).toBe('tab-overview');
     expect(document.body.textContent).toContain('UEE22020');
     expect(document.body.textContent).not.toMatch(/TAFE|Queensland|Provider/i);
+  });
+});
+
+describe('First launch and account sync', () => {
+  it('shows the sign-in screen on first launch and enters the terminal on Continue offline', () => {
+    act(() => root.unmount());
+    localStorage.clear();
+    root = createRoot(container);
+    act(() => root.render(<App />));
+
+    expect(container.querySelector('[data-testid="auth-screen"]')).not.toBeNull();
+    expect(container.querySelector('nav.sidebar')).toBeNull();
+
+    const offlineBtn = container.querySelector<HTMLButtonElement>('.auth-offline-btn')!;
+    act(() => offlineBtn.click());
+
+    expect(container.querySelector('[data-testid="auth-screen"]')).toBeNull();
+    expect(selectedTab()).toBe('tab-dashboard');
+    expect(localStorage.getItem(ACCOUNT_MODE_KEY)).toBe('offline');
+  });
+
+  it('merges local and remote progress on sign-in and shows verification banner when unverified', async () => {
+    act(() => root.unmount());
+    localStorage.clear();
+    const [unitA, unitB] = ALL_UNITS;
+    act(() => progressStore.markTopicComplete(unitA.id, unitA.topics[0].id));
+
+    const saveUserDoc = vi.fn(async () => {});
+    const mockBackend: AccountBackend = {
+      configured: true,
+      onAuthStateChanged(cb) {
+        cb({
+          uid: 'user-42',
+          email: 'alex@example.com',
+          displayName: 'Alex Taylor',
+          emailVerified: false,
+        });
+        return () => {};
+      },
+      signUp: vi.fn(async () => ({ uid: 'user-42', email: 'alex@example.com', displayName: 'Alex Taylor', emailVerified: false })),
+      signIn: vi.fn(async () => ({ uid: 'user-42', email: 'alex@example.com', displayName: 'Alex Taylor', emailVerified: false })),
+      sendPasswordReset: vi.fn(async () => {}),
+      resendVerification: vi.fn(async () => {}),
+      refreshUser: vi.fn(async () => null),
+      signOut: vi.fn(async () => {}),
+      deleteAccount: vi.fn(async () => {}),
+      fetchUserDoc: vi.fn(async () => ({
+        version: 2,
+        email: 'alex@example.com',
+        displayName: 'Alex Taylor',
+        updatedAt: 1000,
+        progress: {
+          ...emptyPersisted(),
+          unitCompletions: { [unitB.id]: { [unitB.topics[0].id]: true } },
+        },
+        settings: { theme: null, timerExpanded: false, updatedAt: 0 },
+      })),
+      saveUserDoc,
+      subscribeUserDoc: () => () => {},
+    };
+
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<App accountBackend={mockBackend} />);
+    });
+
+    expect(progressStore.isTopicComplete(unitA.id, unitA.topics[0].id)).toBe(true);
+    expect(progressStore.isTopicComplete(unitB.id, unitB.topics[0].id)).toBe(true);
+    expect(saveUserDoc).toHaveBeenCalledWith(
+      'user-42',
+      expect.objectContaining({
+        email: 'alex@example.com',
+        displayName: 'Alex Taylor',
+      }),
+    );
+    expect(container.textContent).toContain('VERIFY EMAIL');
   });
 });

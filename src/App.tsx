@@ -14,24 +14,73 @@ import GeometryPanel from './components/GeometryPanel';
 import BlueprintsPanel from './components/BlueprintsPanel';
 import TimeTracker from './components/TimeTracker';
 import HelpModal from './components/HelpModal';
+import AuthScreen from './components/AuthScreen';
+import AccountModal, { SyncStatus } from './components/AccountModal';
+import VerifyEmailBanner from './components/VerifyEmailBanner';
 import { ALL_UNITS, findTopic } from './data/course';
 import { MATH_UNIT } from './data/math';
 import { ALGEBRA_UNIT } from './data/algebra';
 import { GEOMETRY_UNIT } from './data/geometry';
 import { BLUEPRINT_UNIT } from './data/blueprints';
 import { progressStore, useProgress } from './stores/progress';
+import { toPersisted } from './stores/persist';
 import { isUnitUnlocked } from './data/prerequisites';
 import { shouldIgnoreShortcut } from './shortcuts';
 import {
   Settings,
   applyTheme,
+  browserStorage,
   loadSettings,
   resolveTheme,
   saveSettings,
   systemPrefersLight,
 } from './stores/settings';
+import { ACCOUNT_MODE_KEY, formatAuthError } from './stores/authValidation';
+import {
+  AccountBackend,
+  AccountUser,
+  createFirebaseAccountBackend,
+} from './stores/accountBackend';
+import {
+  CloudUserDoc,
+  buildCloudUserDoc,
+  loadSettingsUpdatedAt,
+  mergeProgress,
+  mergeSettings,
+  saveSettingsUpdatedAt,
+  settingsEqual,
+} from './stores/sync';
 
 type NavGroup = 'Study' | 'Records';
+type AccountMode = 'unselected' | 'offline' | 'online';
+
+function loadAccountMode(): AccountMode {
+  const storage = browserStorage();
+  if (!storage) return 'unselected';
+  try {
+    const val = storage.getItem(ACCOUNT_MODE_KEY);
+    if (val === 'offline' || val === 'online') return val;
+  } catch {
+    // ignore storage errors
+  }
+  return 'unselected';
+}
+
+function persistAccountMode(mode: AccountMode): void {
+  const storage = browserStorage();
+  if (!storage) return;
+  try {
+    if (mode === 'unselected') {
+      if ('removeItem' in storage && typeof (storage as Storage).removeItem === 'function') {
+        (storage as Storage).removeItem(ACCOUNT_MODE_KEY);
+      }
+    } else {
+      storage.setItem(ACCOUNT_MODE_KEY, mode);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 /**
  * Sections in sidebar order. `key` is the number shortcut (unchanged from the
@@ -109,7 +158,16 @@ const TIMER_UNITS = [
   BLUEPRINT_UNIT,
 ];
 
-const App: React.FC = () => {
+interface AppProps {
+  accountBackend?: AccountBackend;
+}
+
+const App: React.FC<AppProps> = ({ accountBackend }) => {
+  const backend = React.useMemo(
+    () => accountBackend ?? createFirebaseAccountBackend(),
+    [accountBackend],
+  );
+
   const [activeTab, setActiveTab] = React.useState<TabType>('dashboard');
   const [selectedUnitId, setSelectedUnitId] = React.useState<string | null>(null);
   const [expandedUnits, setExpandedUnits] = React.useState<Record<string, boolean>>({});
@@ -120,10 +178,28 @@ const App: React.FC = () => {
   const [focusRequest, setFocusRequest] = React.useState<UnitFocusRequest | null>(null);
   const progress = useProgress();
   const [settings, setSettings] = React.useState<Settings>(() => loadSettings());
+  const settingsUpdatedAtRef = React.useRef<number>(loadSettingsUpdatedAt());
+  const settingsRef = React.useRef<Settings>(settings);
+  settingsRef.current = settings;
+
   const [prefersLight, setPrefersLight] = React.useState(systemPrefersLight);
   const theme = resolveTheme(settings.theme, prefersLight);
   const themeRef = React.useRef(theme);
   themeRef.current = theme;
+
+  // Account & sync state
+  const [accountMode, setAccountMode] = React.useState<AccountMode>(() => loadAccountMode());
+  const [accountUser, setAccountUser] = React.useState<AccountUser | null>(null);
+  const [authOverlayOpen, setAuthOverlayOpen] = React.useState(false);
+  const [accountModalOpen, setAccountModalOpen] = React.useState(false);
+  const [verifyDismissed, setVerifyDismissed] = React.useState(false);
+  const [syncStatus, setSyncStatus] = React.useState<SyncStatus>('idle');
+  const [lastSyncedAt, setLastSyncedAt] = React.useState<number | null>(null);
+  const [syncError, setSyncError] = React.useState<string | null>(null);
+
+  const lastSyncedFingerprintRef = React.useRef<string>('');
+  const applyingRemoteRef = React.useRef(false);
+  const syncTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Until the user picks a theme, follow the system setting live.
   React.useEffect(() => {
@@ -137,19 +213,234 @@ const App: React.FC = () => {
   React.useEffect(() => applyTheme(theme), [theme]);
   React.useEffect(() => saveSettings(settings), [settings]);
 
+  const updateSettings = React.useCallback((updater: (current: Settings) => Settings) => {
+    const now = Date.now();
+    settingsUpdatedAtRef.current = now;
+    saveSettingsUpdatedAt(now);
+    setSettings(updater);
+  }, []);
+
   const toggleTheme = React.useCallback(() => {
-    setSettings((current) => ({
+    updateSettings((current) => ({
       ...current,
       theme: themeRef.current === 'light' ? 'dark' : 'light',
     }));
+  }, [updateSettings]);
+
+  const applyRemoteDoc = React.useCallback((remote: CloudUserDoc) => {
+    const localProgress = toPersisted(progressStore.getState());
+    const mergedProgress = mergeProgress(localProgress, remote.progress);
+    const mergedSettingsSnap = mergeSettings(
+      { settings: settingsRef.current, updatedAt: settingsUpdatedAtRef.current },
+      { settings: remote.settings, updatedAt: remote.settings.updatedAt },
+    );
+
+    applyingRemoteRef.current = true;
+    try {
+      if (JSON.stringify(mergedProgress) !== JSON.stringify(localProgress)) {
+        progressStore.replaceFromSync(mergedProgress);
+      }
+      if (!settingsEqual(mergedSettingsSnap.settings, settingsRef.current)) {
+        settingsUpdatedAtRef.current = mergedSettingsSnap.updatedAt;
+        saveSettingsUpdatedAt(mergedSettingsSnap.updatedAt);
+        setSettings(mergedSettingsSnap.settings);
+      }
+    } finally {
+      applyingRemoteRef.current = false;
+    }
+
+    return { mergedProgress, mergedSettingsSnap };
   }, []);
+
+  const pushToCloud = React.useCallback(
+    async (user: AccountUser, force = false) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncStatus('offline');
+        return;
+      }
+      const docData = buildCloudUserDoc({
+        email: user.email,
+        displayName: user.displayName,
+        progress: toPersisted(progressStore.getState()),
+        settings: settingsRef.current,
+        settingsUpdatedAt: settingsUpdatedAtRef.current,
+      });
+      const fingerprint = JSON.stringify({
+        progress: docData.progress,
+        settings: docData.settings,
+        displayName: docData.displayName,
+      });
+      if (!force && fingerprint === lastSyncedFingerprintRef.current) {
+        return;
+      }
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        await backend.saveUserDoc(user.uid, docData);
+        lastSyncedFingerprintRef.current = fingerprint;
+        setLastSyncedAt(Date.now());
+        setSyncStatus('synced');
+      } catch (err) {
+        setSyncStatus(
+          typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error',
+        );
+        setSyncError(formatAuthError(err));
+      }
+    },
+    [backend],
+  );
+
+  const performFullSync = React.useCallback(
+    async (user: AccountUser) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncStatus('offline');
+        return;
+      }
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        const remote = await backend.fetchUserDoc(user.uid);
+        if (remote) {
+          applyRemoteDoc(remote);
+        }
+        await pushToCloud(user, true);
+      } catch (err) {
+        setSyncStatus(
+          typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error',
+        );
+        setSyncError(formatAuthError(err));
+      }
+    },
+    [applyRemoteDoc, backend, pushToCloud],
+  );
+
+  // Observe Firebase Auth state
+  React.useEffect(() => {
+    return backend.onAuthStateChanged((user) => {
+      setAccountUser(user);
+      if (user) {
+        setAccountMode('online');
+        persistAccountMode('online');
+        setAuthOverlayOpen(false);
+      } else {
+        setSyncStatus('idle');
+        setSyncError(null);
+        lastSyncedFingerprintRef.current = '';
+      }
+    });
+  }, [backend]);
+
+  // Initial merge + live Firestore sync while signed in
+  React.useEffect(() => {
+    if (!accountUser) return;
+    let cancelled = false;
+
+    void performFullSync(accountUser);
+
+    const unsubscribeSnapshot = backend.subscribeUserDoc(
+      accountUser.uid,
+      (remote) => {
+        if (cancelled || !remote) return;
+        const { mergedProgress, mergedSettingsSnap } = applyRemoteDoc(remote);
+        const fingerprint = JSON.stringify({
+          progress: mergedProgress,
+          settings: {
+            ...mergedSettingsSnap.settings,
+            updatedAt: mergedSettingsSnap.updatedAt,
+          },
+          displayName: accountUser.displayName,
+        });
+        lastSyncedFingerprintRef.current = fingerprint;
+        setLastSyncedAt(Date.now());
+        setSyncStatus('synced');
+        setSyncError(null);
+      },
+      (err) => {
+        if (cancelled) return;
+        setSyncStatus(
+          typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'error',
+        );
+        setSyncError(formatAuthError(err));
+      },
+    );
+
+    const schedulePush = () => {
+      if (cancelled || applyingRemoteRef.current) return;
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = setTimeout(() => {
+        void pushToCloud(accountUser);
+      }, 700);
+    };
+
+    const unsubscribeProgress = progressStore.subscribe(schedulePush);
+    const onOnline = () => void performFullSync(accountUser);
+    const onOffline = () => setSyncStatus('offline');
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    return () => {
+      cancelled = true;
+      unsubscribeSnapshot();
+      unsubscribeProgress();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      if (syncTimerRef.current) {
+        clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+    };
+  }, [accountUser, applyRemoteDoc, backend, performFullSync, pushToCloud]);
+
+  // Push display settings changes when signed in
+  React.useEffect(() => {
+    if (!accountUser || applyingRemoteRef.current) return;
+    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = setTimeout(() => {
+      void pushToCloud(accountUser);
+    }, 700);
+  }, [accountUser, pushToCloud, settings]);
+
+  const handleContinueOffline = () => {
+    setAccountMode('offline');
+    persistAccountMode('offline');
+    setAuthOverlayOpen(false);
+  };
+
+  const handleAuthenticated = (user: AccountUser) => {
+    setAccountUser(user);
+    setAccountMode('online');
+    persistAccountMode('online');
+    setVerifyDismissed(false);
+    setAuthOverlayOpen(false);
+  };
+
+  const handleSignOut = async () => {
+    await backend.signOut();
+    setAccountUser(null);
+    setAccountModalOpen(false);
+    setAccountMode('offline');
+    persistAccountMode('offline');
+  };
+
+  const handleDeleteAccount = async (currentPassword?: string) => {
+    await backend.deleteAccount(currentPassword);
+    setAccountUser(null);
+    setAccountModalOpen(false);
+    setAccountMode('offline');
+    persistAccountMode('offline');
+  };
+
+  const handleRefreshUser = async () => {
+    const refreshed = await backend.refreshUser();
+    if (refreshed) setAccountUser(refreshed);
+  };
 
   // The timer panel is a compact bar while idle unless the user opened it;
   // it is always open while the timer runs.
   const timerRunning = progress.startTime !== null;
   const timerOpen = timerRunning || settings.timerExpanded;
   const toggleTimerPanel = () =>
-    setSettings((current) => ({ ...current, timerExpanded: !current.timerExpanded }));
+    updateSettings((current) => ({ ...current, timerExpanded: !current.timerExpanded }));
 
   // A focus request is used once: forget it when leaving the Units tab so
   // coming back later does not jump to that unit / topic again.
@@ -165,10 +456,11 @@ const App: React.FC = () => {
 
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      // Escape always closes the help dialog (QuizModal / HelpModal also
-      // handle Escape themselves), even while other shortcuts are blocked.
+      // Escape always closes open dialogs, even while other shortcuts are blocked.
       if (event.key === 'Escape') {
         setHelpOpen(false);
+        setAccountModalOpen(false);
+        setAuthOverlayOpen(false);
         return;
       }
       if (shouldIgnoreShortcut(event)) return;
@@ -258,6 +550,21 @@ const App: React.FC = () => {
     setActiveTab('units');
   };
 
+  // First-launch sign-in / create account screen (with a clear "Continue offline" option).
+  if (accountMode === 'unselected' && !accountUser) {
+    return (
+      <div className="terminal-app" data-block-shortcuts="true">
+        <AuthScreen
+          backend={backend}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onAuthenticated={handleAuthenticated}
+          onContinueOffline={handleContinueOffline}
+        />
+      </div>
+    );
+  }
+
   const renderDashboard = () => (
     <Dashboard
       units={ALL_UNITS}
@@ -321,7 +628,20 @@ const App: React.FC = () => {
       <TerminalHeader
         theme={theme}
         onToggleTheme={toggleTheme}
+        accountUser={accountUser}
+        syncStatus={syncStatus}
+        onOpenAccount={() => setAccountModalOpen(true)}
+        onOpenSignIn={() => setAuthOverlayOpen(true)}
       />
+
+      {accountUser && !accountUser.emailVerified && !verifyDismissed && (
+        <VerifyEmailBanner
+          email={accountUser.email}
+          onResend={() => backend.resendVerification()}
+          onRefresh={handleRefreshUser}
+          onDismiss={() => setVerifyDismissed(true)}
+        />
+      )}
 
       <div className="terminal-content">
         <nav className="sidebar" aria-label="Sections">
@@ -445,6 +765,30 @@ const App: React.FC = () => {
 
       <StatusBar />
       {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
+      {authOverlayOpen && !accountUser && (
+        <AuthScreen
+          backend={backend}
+          isOverlay
+          theme={theme}
+          onAuthenticated={handleAuthenticated}
+          onContinueOffline={handleContinueOffline}
+          onClose={() => setAuthOverlayOpen(false)}
+        />
+      )}
+      {accountModalOpen && accountUser && (
+        <AccountModal
+          user={accountUser}
+          syncStatus={syncStatus}
+          lastSyncedAt={lastSyncedAt}
+          syncError={syncError}
+          onSyncNow={() => performFullSync(accountUser)}
+          onResendVerification={() => backend.resendVerification()}
+          onRefreshUser={handleRefreshUser}
+          onSignOut={handleSignOut}
+          onDeleteAccount={handleDeleteAccount}
+          onClose={() => setAccountModalOpen(false)}
+        />
+      )}
     </div>
   );
 };

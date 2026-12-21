@@ -18,7 +18,7 @@ const PRODUCTION_CSP = [
   "style-src 'self'",
   "img-src 'self' data: blob:",
   "font-src 'self'",
-  "connect-src 'self'",
+  "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com wss://firestore.googleapis.com",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -64,6 +64,10 @@ export default defineConfig({
             {
               name: 'vendor',
               test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+            },
+            {
+              name: 'firebase',
+              test: /[\\/]node_modules[\\/](@?firebase|@grpc|protobufjs)[\\/]/,
             },
           ],
         },

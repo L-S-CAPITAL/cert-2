@@ -75,10 +75,7 @@
       "artifactName": "ElectroTech-Terminal-${version}-linux-${arch}.${ext}"
     }
   },
-  "dependencies": {},
   "devDependencies": {
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
     "@electron/fuses": "^2.1.3",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
@@ -87,7 +84,10 @@
     "cross-env": "^10.1.0",
     "electron": "^44.4.5",
     "electron-builder": "^26.18.0",
+    "firebase": "^13.5.1",
     "jsdom": "^30.1.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.4",
     "vitest": "^5.1.2",
